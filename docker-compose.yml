@@ -1,0 +1,8 @@
+services:
+  defect-batcher:
+    build: .
+    image: defect-batcher:dev
+    container_name: defect-batcher
+    ports:
+      - "8080:8080"
+    restart: unless-stopped

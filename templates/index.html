@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>缺陷分割拼批试跑台</title>
+<style>
+  body { font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; margin: 24px; color: #222; }
+  h1 { font-size: 20px; }
+  h2 { font-size: 16px; margin-top: 28px; }
+  fieldset { border: 1px solid #ccc; border-radius: 6px; padding: 12px 16px; max-width: 860px; }
+  label { margin-right: 16px; }
+  input[type=number] { width: 110px; }
+  button { padding: 4px 14px; margin-left: 8px; cursor: pointer; }
+  table { border-collapse: collapse; margin-top: 10px; min-width: 860px; }
+  th, td { border: 1px solid #ddd; padding: 4px 10px; font-size: 13px; text-align: left; }
+  th { background: #f4f4f4; }
+  .queued  { color: #b07d00; }
+  .batched { color: #0a7a28; }
+  .rejected{ color: #c01818; }
+  #roundState { font-weight: 600; margin-left: 12px; }
+  #uploadResult { font-size: 13px; margin-top: 8px; white-space: pre-line; }
+  .muted { color: #888; font-size: 12px; }
+</style>
+</head>
+<body>
+<h1>缺陷分割拼批试跑台 <span class="muted">两台线扫相机共用一台分割机</span></h1>
+
+<fieldset>
+  <legend>轮次控制</legend>
+  <label>每批像素上限 <input type="number" id="pixelBudget" value="1000000" min="1"></label>
+  <label>最长凑批时间(ms) <input type="number" id="maxWaitMs" value="2000" min="50" step="50"></label>
+  <label>分割阈值 <input type="number" id="threshold" value="128" min="0" max="255"></label>
+  <button id="btnStart">开一轮</button>
+  <button id="btnStop">结束并派出尾批</button>
+  <span id="roundState"></span>
+</fieldset>
+
+<fieldset style="margin-top:14px">
+  <legend>上传灰度 PNG（可多张、可陆续上传）</legend>
+  <input type="file" id="fileInput" accept="image/png" multiple>
+  <button id="btnUpload">上传</button>
+  <div id="uploadResult"></div>
+</fieldset>
+
+<h2>图片明细 <span class="muted">批号 / 实际张量尺寸 / 等待时间</span></h2>
+<table id="itemTable">
+  <thead><tr>
+    <th>ID</th><th>文件名</th><th>原始尺寸</th><th>状态</th><th>批号</th>
+    <th>实际张量尺寸(N×H×W)</th><th>等待(ms)</th><th>缺陷像素</th><th>掩膜</th>
+  </tr></thead>
+  <tbody></tbody>
+</table>
+
+<h2>批次记录</h2>
+<table id="batchTable">
+  <thead><tr>
+    <th>批号</th><th>触发原因</th><th>张量尺寸(N×H×W)</th><th>张数</th><th>图片ID</th><th>派批时刻</th>
+  </tr></thead>
+  <tbody></tbody>
+</table>
+
+<script>
+const $ = id => document.getElementById(id);
+const reasonText = {budget_full: "预算凑满", timeout: "凑批超时", flush: "结束轮次 flush"};
+
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  return {status: r.status, body: await r.json()};
+}
+
+$("btnStart").onclick = async () => {
+  const payload = {
+    pixel_budget: +$("pixelBudget").value,
+    max_wait_ms: +$("maxWaitMs").value,
+    threshold: +$("threshold").value,
+  };
+  const {status, body} = await api("/api/round/start", {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(payload),
+  });
+  if (!body.ok) alert("开轮失败: " + body.error);
+  refresh();
+};
+
+$("btnStop").onclick = async () => {
+  const {body} = await api("/api/round/stop", {method: "POST"});
+  if (!body.ok) alert(body.error);
+  refresh();
+};
+
+$("btnUpload").onclick = async () => {
+  const files = $("fileInput").files;
+  if (!files.length) return;
+  const fd = new FormData();
+  for (const f of files) fd.append("files", f);
+  const {status, body} = await api("/api/upload", {method: "POST", body: fd});
+  if (!body.ok && !body.results) { $("uploadResult").textContent = "上传失败: " + body.error; return; }
+  $("uploadResult").textContent = (body.results || []).map(r =>
+    r.accepted ? `✔ ${r.name} 已入队 (#${r.id})` : `✘ ${r.name} 退回：${r.error}`
+  ).join("\n");
+  $("fileInput").value = "";
+  refresh();
+};
+
+function fmtShape(s) { return s ? s.join("×") : "-"; }
+
+async function refresh() {
+  const {body} = await api("/api/status");
+  const rd = body.round;
+  $("roundState").textContent = rd.active
+    ? `● 进行中｜上限 ${rd.pixel_budget}px｜凑批 ${rd.max_wait_ms}ms｜阈值 ${rd.threshold}｜排队 ${rd.queued} 张`
+    : "○ 未开轮";
+
+  $("itemTable").querySelector("tbody").innerHTML = body.items.map(it => {
+    const wait = it.status === "queued" ? `${it.waiting_ms}（排队中）`
+               : it.wait_ms != null ? it.wait_ms : "-";
+    const mask = it.has_mask ? `<a href="/masks/${it.id}.png" target="_blank">查看</a>` : "-";
+    const statusTxt = it.status === "rejected" ? `已退回：${it.reject_reason}`
+                    : it.status === "queued" ? "排队中" : "已派批";
+    return `<tr class="${it.status}">
+      <td>${it.id}</td><td>${it.name}</td>
+      <td>${it.width}×${it.height} (${it.pixels}px)</td>
+      <td>${statusTxt}</td>
+      <td>${it.batch_id ?? "-"}</td>
+      <td>${fmtShape(it.tensor_shape)}</td>
+      <td>${wait}</td>
+      <td>${it.defect_pixels ?? "-"}</td>
+      <td>${mask}</td></tr>`;
+  }).join("");
+
+  $("batchTable").querySelector("tbody").innerHTML = body.batches.map(b => `
+    <tr><td>${b.batch_id}</td><td>${reasonText[b.reason] || b.reason}</td>
+    <td>${fmtShape(b.tensor_shape)}</td><td>${b.count}</td>
+    <td>${b.image_ids.join(", ")}</td>
+    <td>${new Date(b.dispatched_at * 1000).toLocaleTimeString()}</td></tr>`).join("");
+}
+
+setInterval(refresh, 1000);
+refresh();
+</script>
+</body>
+</html>
