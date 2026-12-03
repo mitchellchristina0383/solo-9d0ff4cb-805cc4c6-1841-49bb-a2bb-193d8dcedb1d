@@ -2,24 +2,39 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>缺陷分割拼批试跑台</title>
 <style>
   body { font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; margin: 24px; color: #222; }
   h1 { font-size: 20px; }
   h2 { font-size: 16px; margin-top: 28px; }
-  fieldset { border: 1px solid #ccc; border-radius: 6px; padding: 12px 16px; max-width: 860px; }
+  fieldset { border: 1px solid #ccc; border-radius: 6px; padding: 12px 16px; max-width: 1080px; }
   label { margin-right: 16px; }
   input[type=number] { width: 110px; }
   button { padding: 4px 14px; margin-left: 8px; cursor: pointer; }
-  table { border-collapse: collapse; margin-top: 10px; min-width: 860px; }
-  th, td { border: 1px solid #ddd; padding: 4px 10px; font-size: 13px; text-align: left; }
-  th { background: #f4f4f4; }
+  table { border-collapse: collapse; margin-top: 10px; min-width: 1180px; }
+  th, td { border: 1px solid #ddd; padding: 4px 10px; font-size: 13px; text-align: left; vertical-align: top; }
+  th { background: #f4f4f4; white-space: nowrap; }
   .queued  { color: #b07d00; }
   .batched { color: #0a7a28; }
   .rejected{ color: #c01818; }
+  .chunked { color: #0a7a28; font-weight: 600; }
   #roundState { font-weight: 600; margin-left: 12px; }
   #uploadResult { font-size: 13px; margin-top: 8px; white-space: pre-line; }
   .muted { color: #888; font-size: 12px; }
+  .hint { font-size: 12px; color: #666; margin: 6px 0 0; max-width: 1080px; line-height: 1.6; }
+  .rerun-btn { padding: 2px 10px; font-size: 12px; margin-left: 0; white-space: nowrap; }
+  .rerun-btn:disabled { cursor: not-allowed; opacity: .55; }
+  .rr-running { color: #1a5fb4; font-size: 12px; white-space: nowrap; }
+  .rr-running progress { width: 110px; height: 10px; display: block; margin-top: 2px; }
+  .rr-ok { color: #0a7a28; font-size: 12px; white-space: nowrap; }
+  .rr-stop { color: #c01818; font-size: 12px; max-width: 280px; display: inline-block; line-height: 1.5; }
+  .mask-link { white-space: nowrap; font-size: 12px; }
+  .rerun-bar { display: none; margin: 10px 0 0; padding: 8px 12px; border-radius: 6px;
+    background: #eef5ff; border: 1px solid #b9d4f5; font-size: 13px; max-width: 1080px; line-height: 1.6; }
+  .rerun-bar.on { display: block; }
+  tr.chunk-row td { background: #f7faff; }
+  .table-wrap { overflow-x: auto; }
 </style>
 </head>
 <body>
@@ -40,28 +55,48 @@
   <input type="file" id="fileInput" accept="image/png" multiple>
   <button id="btnUpload">上传</button>
   <div id="uploadResult"></div>
+  <p class="hint">
+    规则：普通图照常 FIFO 入队拼批，按补齐后总像素（N×maxH×maxW）核算上限；
+    单图自身像素超上限的 PNG 会被退回，可在下方图片明细该行点
+    <b>「分块补跑」</b>：把图切成每块面积不超过本轮上限的矩形块，一次只补跑一张，
+    逐块沿用本轮阈值与同一分割器推理；补跑期间普通图到期仍优先派普通批；
+    各块全部成功后才开放<b>原尺寸掩膜下载</b>（拼接结果与整图分割逐像素一致）。
+    任一块失败或本轮结束即中止补跑并说明原因，不开放掩膜。
+  </p>
 </fieldset>
 
-<h2>图片明细 <span class="muted">批号 / 实际张量尺寸 / 等待时间</span></h2>
+<div id="rerunBar" class="rerun-bar"></div>
+
+<h2>图片明细 <span class="muted">批号 / 实际张量尺寸 / 等待时间 / 分块补跑</span></h2>
+<div class="table-wrap">
 <table id="itemTable">
   <thead><tr>
-    <th>ID</th><th>文件名</th><th>原始尺寸</th><th>状态</th><th>批号</th>
-    <th>实际张量尺寸(N×H×W)</th><th>等待(ms)</th><th>缺陷像素</th><th>掩膜</th>
+    <th>ID</th><th>文件名</th><th>原始尺寸</th><th>状态</th><th>分块补跑</th>
+    <th>批号</th><th>实际张量尺寸(N×H×W)</th><th>等待(ms)</th><th>缺陷像素</th><th>掩膜</th>
   </tr></thead>
   <tbody></tbody>
 </table>
+</div>
 
-<h2>批次记录</h2>
+<h2>批次 / 推理记录</h2>
+<div class="table-wrap">
 <table id="batchTable">
   <thead><tr>
-    <th>批号</th><th>触发原因</th><th>张量尺寸(N×H×W)</th><th>张数</th><th>图片ID</th><th>派批时刻</th>
+    <th>批号</th><th>类型</th><th>触发原因</th><th>张量尺寸(N×H×W)</th><th>补齐总像素</th>
+    <th>张数</th><th>图片ID / 分块</th><th>派批时刻</th>
   </tr></thead>
   <tbody></tbody>
 </table>
+</div>
 
 <script>
 const $ = id => document.getElementById(id);
-const reasonText = {budget_full: "预算凑满", timeout: "凑批超时", flush: "结束轮次 flush"};
+const reasonText = {budget_full: "预算凑满", timeout: "凑批超时", flush: "结束轮次 flush", chunk: "分块补跑块"};
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c =>
+    ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+}
 
 async function api(path, opts) {
   const r = await fetch(path, opts);
@@ -74,7 +109,7 @@ $("btnStart").onclick = async () => {
     max_wait_ms: +$("maxWaitMs").value,
     threshold: +$("threshold").value,
   };
-  const {status, body} = await api("/api/round/start", {
+  const {body} = await api("/api/round/start", {
     method: "POST", headers: {"Content-Type": "application/json"},
     body: JSON.stringify(payload),
   });
@@ -93,46 +128,130 @@ $("btnUpload").onclick = async () => {
   if (!files.length) return;
   const fd = new FormData();
   for (const f of files) fd.append("files", f);
-  const {status, body} = await api("/api/upload", {method: "POST", body: fd});
+  const {body} = await api("/api/upload", {method: "POST", body: fd});
   if (!body.ok && !body.results) { $("uploadResult").textContent = "上传失败: " + body.error; return; }
   $("uploadResult").textContent = (body.results || []).map(r =>
-    r.accepted ? `✔ ${r.name} 已入队 (#${r.id})` : `✘ ${r.name} 退回：${r.error}`
+    r.accepted ? `✔ ${r.name} 已入队 (#${r.id})`
+      : `✘ ${r.name} 退回：${r.error}` +
+        (/超过每批上限/.test(r.error || "") ? "（可在图片明细该行点「分块补跑」）" : "")
   ).join("\n");
   $("fileInput").value = "";
   refresh();
 };
 
+// 事件委托：每行的「分块补跑」按钮由 refresh 重渲染，委托在 tbody 上即可
+$("itemTable").querySelector("tbody").addEventListener("click", async (e) => {
+  const btn = e.target.closest("button[data-rerun-id]");
+  if (!btn || btn.disabled) return;
+  const id = btn.dataset.rerunId;
+  btn.disabled = true;
+  btn.textContent = "发起中…";
+  const {body} = await api(`/api/rerun/${id}`, {method: "POST"});
+  if (!body.ok) alert("分块补跑发起失败: " + body.error);
+  refresh();
+});
+
 function fmtShape(s) { return s ? s.join("×") : "-"; }
+
+function rerunCell(it, anyActive) {
+  const rr = it.rerun;
+  if (it.status === "rejected" && !rr) {
+    const disabled = anyActive ? "disabled" : "";
+    const title = anyActive
+      ? "已有分块补跑进行中，一次只补跑一张，请等当前补跑结束"
+      : "把该图切成每块像素不超过本轮上限的矩形块，逐块沿用本轮阈值补跑";
+    return `<button class="rerun-btn" data-rerun-id="${it.id}" ${disabled} title="${esc(title)}">分块补跑</button>`;
+  }
+  if (rr) {
+    if (rr.status === "running") {
+      return `<div class="rr-running">补跑中 ${rr.done}/${rr.total} 块` +
+        `<progress max="${rr.total}" value="${rr.done}"></progress></div>`;
+    }
+    if (rr.status === "succeeded") {
+      return `<span class="rr-ok">✓ 补跑成功（${rr.total} 块全部拼接）</span>`;
+    }
+    if (rr.status === "aborted") {
+      return `<span class="rr-stop">✗ 已中止：${esc(rr.message || "轮次结束，补跑停止")}</span>`;
+    }
+    if (rr.status === "failed") {
+      return `<span class="rr-stop">✗ 补跑失败：${esc(rr.message || "某块推理失败")}</span>`;
+    }
+  }
+  return "-";
+}
 
 async function refresh() {
   const {body} = await api("/api/status");
   const rd = body.round;
+  const activeId = body.rerun_active_id;
   $("roundState").textContent = rd.active
-    ? `● 进行中｜上限 ${rd.pixel_budget}px｜凑批 ${rd.max_wait_ms}ms｜阈值 ${rd.threshold}｜排队 ${rd.queued} 张`
+    ? `● 进行中｜上限 ${rd.pixel_budget}px｜凑批 ${rd.max_wait_ms}ms｜阈值 ${rd.threshold}｜排队 ${rd.queued} 张` +
+      (activeId != null ? `｜分块补跑 #${activeId} 进行中（一次一张）` : "")
     : "○ 未开轮";
+
+  const activeItem = activeId != null ? body.items.find(it => it.id === activeId) : null;
+  const bar = $("rerunBar");
+  if (activeItem && activeItem.rerun) {
+    const rr = activeItem.rerun;
+    bar.className = "rerun-bar on";
+    bar.innerHTML = `▶ 分块补跑进行中：图片 #${activeItem.id}「${esc(activeItem.name)}」` +
+      `，已完成 <b>${rr.done}/${rr.total}</b> 块（每块推理按补齐后总像素核算，不超过 ${rd.pixel_budget}px）。` +
+      `补跑节拍会先让到期的普通批派出；全部块成功后才开放原尺寸掩膜下载。`;
+  } else {
+    bar.className = "rerun-bar";
+    bar.textContent = "";
+  }
 
   $("itemTable").querySelector("tbody").innerHTML = body.items.map(it => {
     const wait = it.status === "queued" ? `${it.waiting_ms}（排队中）`
                : it.wait_ms != null ? it.wait_ms : "-";
-    const mask = it.has_mask ? `<a href="/masks/${it.id}.png" target="_blank">查看</a>` : "-";
-    const statusTxt = it.status === "rejected" ? `已退回：${it.reject_reason}`
-                    : it.status === "queued" ? "排队中" : "已派批";
+    let mask;
+    if (it.has_mask) {
+      mask = `<a class="mask-link" href="/masks/${it.id}.png" target="_blank"
+                download="mask-${it.id}.png">⬇ 原尺寸掩膜下载</a>`;
+    } else if (it.rerun && (it.rerun.status === "running")) {
+      mask = '<span class="muted">各块成功后开放</span>';
+    } else if (it.rerun && (it.rerun.status === "failed" || it.rerun.status === "aborted")) {
+      mask = '<span class="muted">不开放</span>';
+    } else {
+      mask = "-";
+    }
+    let statusTxt;
+    if (it.status === "rejected") statusTxt = `已退回：${esc(it.reject_reason || "")}`;
+    else if (it.status === "queued") statusTxt = "排队中";
+    else if (it.status === "chunked") statusTxt = "分块补跑成功（原尺寸掩膜已生成）";
+    else statusTxt = "已派批";
+    const batchCell = it.status === "chunked" && it.rerun
+      ? `分块 ×${it.rerun.total}`
+      : (it.batch_id ?? "-");
     return `<tr class="${it.status}">
-      <td>${it.id}</td><td>${it.name}</td>
+      <td>${it.id}</td>
+      <td>${esc(it.name)}</td>
       <td>${it.width}×${it.height} (${it.pixels}px)</td>
       <td>${statusTxt}</td>
-      <td>${it.batch_id ?? "-"}</td>
+      <td>${rerunCell(it, activeId != null)}</td>
+      <td>${batchCell}</td>
       <td>${fmtShape(it.tensor_shape)}</td>
       <td>${wait}</td>
       <td>${it.defect_pixels ?? "-"}</td>
       <td>${mask}</td></tr>`;
   }).join("");
 
-  $("batchTable").querySelector("tbody").innerHTML = body.batches.map(b => `
-    <tr><td>${b.batch_id}</td><td>${reasonText[b.reason] || b.reason}</td>
-    <td>${fmtShape(b.tensor_shape)}</td><td>${b.count}</td>
-    <td>${b.image_ids.join(", ")}</td>
-    <td>${new Date(b.dispatched_at * 1000).toLocaleTimeString()}</td></tr>`).join("");
+  $("batchTable").querySelector("tbody").innerHTML = body.batches.map(b => {
+    const target = b.kind === "chunk"
+      ? `#${b.chunk_image_id} 第 ${(b.chunk_index ?? 0) + 1} 块`
+      : b.image_ids.join(", ");
+    const shapeTitle = `补齐后总像素 ${b.padded_pixels}；本轮上限 ${rd.pixel_budget ?? "-"}`;
+    return `<tr class="${b.kind === "chunk" ? "chunk-row" : ""}">
+      <td>${b.batch_id}</td>
+      <td>${b.kind === "chunk" ? "分块补跑" : "普通批"}</td>
+      <td>${reasonText[b.reason] || b.reason}</td>
+      <td title="${shapeTitle}">${fmtShape(b.tensor_shape)}</td>
+      <td>${b.padded_pixels}</td>
+      <td>${b.count}</td>
+      <td>${target}</td>
+      <td>${new Date(b.dispatched_at * 1000).toLocaleTimeString()}</td></tr>`;
+  }).join("");
 }
 
 setInterval(refresh, 1000);

@@ -17,10 +17,15 @@ from batching import (
     RoundAlreadyActive,
     RoundConfig,
     RoundNotActive,
+    RerunConflict,
 )
 
 app = Flask(__name__)
-batcher = Batcher()
+# CHUNK_STEP_MS：分块补跑时相邻块推理之间的节流毫秒数（默认 50）。
+# 既让试跑页能看到逐块进度，也给普通批到期派批留出调度窗口；设 0 可关闭。
+batcher = Batcher(
+    chunk_step_delay_s=float(os.environ.get("CHUNK_STEP_MS", "50")) / 1000.0
+)
 
 
 def load_gray_png(raw: bytes) -> np.ndarray:
@@ -108,6 +113,26 @@ def upload():
 @app.get("/api/status")
 def status():
     return jsonify(batcher.snapshot())
+
+
+@app.post("/api/rerun/<int:image_id>")
+def rerun_chunk(image_id: int):
+    """对单图超限被退回的灰度 PNG 发起「分块补跑」（一次只补跑一张）。"""
+    try:
+        item = batcher.start_chunk_rerun(image_id)
+    except RoundNotActive as e:
+        return jsonify({"ok": False, "error": str(e)}), 409
+    except RerunConflict as e:
+        return jsonify({"ok": False, "error": str(e)}), 409
+    except KeyError:
+        return jsonify({"ok": False, "error": f"图片 #{image_id} 不存在"}), 404
+    return jsonify({
+        "ok": True,
+        "id": item.image_id,
+        "name": item.name,
+        "rerun_status": item.rerun_status,
+        "chunk_total": item.chunk_total,
+    })
 
 
 @app.get("/masks/<int:image_id>.png")

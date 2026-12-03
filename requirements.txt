@@ -2,3 +2,4 @@ flask>=3.0,<4
 numpy>=1.26
 pillow>=10.0
 gunicorn>=21.2
+requests>=2.31
